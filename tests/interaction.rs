@@ -554,6 +554,96 @@ fn stuck_list_follows_a_growing_last_row() {
     }
 }
 
+fn streaming_list(trailing_row: bool) -> Ui<(usize, f32)> {
+    Ui::new((24, 120.0), move |&(lines, above): &(usize, f32)| {
+        let rows = list(if trailing_row { 3 } else { 2 }, 120.0, move |i| match i {
+            0 => rect().fill_width().height(above),
+            1 => text("paragraph\n".repeat(lines)).font_size(18.0).line_height(2.0),
+            _ => rect().fill_width().height(300.0).background(Color::RED),
+        });
+        scroll(rows).stick_to_bottom()
+    })
+}
+
+#[test]
+fn streaming_list_follows_the_end_only_while_parked() {
+    let mut ui = streaming_list(false);
+    let size = (400.0, 360.0);
+    ui.frame(size);
+    ui.state.0 += 1;
+    ui.frame(size);
+    assert_eq!(last_text_bottom(&ui), size.1);
+    ui.wheel((200.0, 180.0), 192.0, ruru::WheelPhase::Line);
+    ui.frame(size);
+    assert_eq!(last_text_bottom(&ui), size.1 + 192.0);
+    let y = texts(&ui)[0].pos.1;
+    for _ in 0..3 {
+        ui.state.0 += 1;
+        ui.frame(size);
+        assert_eq!(texts(&ui)[0].pos.1, y, "appending below must not move existing lines");
+    }
+    ui.wheel((200.0, 180.0), -1000.0, ruru::WheelPhase::Line);
+    ui.frame(size);
+    assert_eq!(last_text_bottom(&ui), size.1);
+    ui.state.0 += 1;
+    ui.frame(size);
+    assert_eq!(last_text_bottom(&ui), size.1, "returning to the end resumes following");
+}
+
+#[test]
+fn streaming_list_stays_parked_when_two_changes_cancel_in_height() {
+    let mut ui = streaming_list(false);
+    let size = (400.0, 360.0);
+    ui.frame(size);
+    ui.state.0 += 1;
+    ui.state.1 -= 36.0;
+    ui.frame(size);
+    assert_eq!(last_text_bottom(&ui), size.1, "same total height, still parked");
+    ui.state.0 += 1;
+    ui.frame(size);
+    assert_eq!(last_text_bottom(&ui), size.1, "keep following the growing row");
+}
+
+#[test]
+fn streaming_list_shrinking_a_clipped_row_keeps_content_in_view() {
+    let mut ui = streaming_list(false);
+    let size = (400.0, 360.0);
+    ui.frame(size);
+    ui.state.0 -= 1;
+    ui.frame(size);
+    assert_eq!(last_text_bottom(&ui), size.1, "stay at the end while parked");
+    ui.wheel((200.0, 180.0), 192.0, ruru::WheelPhase::Line);
+    ui.frame(size);
+    assert_eq!(last_text_bottom(&ui), size.1 + 192.0);
+    ui.state.0 = 2;
+    ui.frame(size);
+    assert_eq!(texts(&ui).first().map(|t| t.pos.1), Some(ui.state.1), "show the short row immediately");
+    ui.state.0 = 24;
+    ui.frame(size);
+    assert_eq!(last_text_bottom(&ui), size.1, "follow the end again once everything fits");
+}
+
+#[test]
+fn streaming_list_keeps_the_clipped_row_stable_with_the_next_row_visible() {
+    let mut ui = streaming_list(true);
+    let size = (400.0, 360.0);
+    ui.frame(size);
+    ui.wheel((200.0, 180.0), 192.0, ruru::WheelPhase::Line);
+    ui.frame(size);
+    let y = texts(&ui)[0].pos.1;
+    let next = quads(&ui, Color::RED)[0][1];
+    ui.state.1 += 50.0;
+    ui.frame(size);
+    assert_eq!(texts(&ui)[0].pos.1, y, "compensate growth entirely above the viewport");
+    ui.state.0 += 1;
+    ui.frame(size);
+    assert_eq!(texts(&ui)[0].pos.1, y);
+    assert_eq!(quads(&ui, Color::RED)[0][1], next + 36.0);
+    ui.state.0 -= 1;
+    ui.frame(size);
+    assert_eq!(quads(&ui, Color::RED)[0][1], next + 36.0, "keep the next row anchored on shrink");
+}
+
 #[test]
 fn window_drag_asks_the_window_to_move_but_not_through_buttons() {
     use ruru::WindowRequest;
@@ -2122,7 +2212,7 @@ fn marker_y(ui: &Ui<()>, i: usize) -> Option<f32> {
 }
 
 /// Bottom of the last row's text on screen.
-fn last_text_bottom(ui: &Ui<()>) -> f32 {
+fn last_text_bottom(ui: &Ui<impl Sized>) -> f32 {
     texts(ui).iter().map(|t| t.pos.1 + t.size.1).fold(f32::MIN, f32::max)
 }
 

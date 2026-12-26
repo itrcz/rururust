@@ -1898,7 +1898,8 @@ impl<S> Painter<'_, S> {
                 // Chat-style: start at the end and follow new content while parked there.
                 // Shrinking too: a lazy row measured smaller than its estimate must not
                 // leave the view hanging past the end and bouncing back.
-                if stick && s.navigation.is_none() && (s.used == 0 || (parked && max != s.max)) {
+                // Rows above can shrink by exactly as much as the tail grows.
+                if stick && s.navigation.is_none() && (s.used == 0 || (parked && (max != s.max || ln.shift != 0.0))) {
                     s.offset = max;
                 }
                 s.max = max;

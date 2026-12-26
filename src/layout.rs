@@ -24,8 +24,8 @@ pub(crate) struct Lx<'a> {
     pub menu: Option<u64>,
     /// The view whose tooltip shows.
     pub tip: Option<u64>,
-    /// How far lazy lists moved their anchor row while re-measuring for a new width; the
-    /// enclosing scroll view takes it into its offset (see `LNode::shift`).
+    /// The enclosing scroll view follows the anchor row as lazy lists re-measure
+    /// their rows (see `LNode::shift`).
     pub shift: f32,
     /// A bottom-following scroll measures its lazy tail before selecting the first offset.
     pub tail_viewport: Option<f32>,
@@ -297,7 +297,10 @@ pub(crate) fn layout<S>(v: &View<S>, prop: (Option<f32>, Option<f32>), lx: &mut 
                 }
                 let cache = lx.text.lists.entry(id).or_default();
                 for (i, h) in fresh {
-                    if was > 0.0 && i < anchor { lx.shift += h - old[i]; }
+                    // Appending lines to the clipped row must not move existing text.
+                    // Still compensate shrinkage so the offset stays inside the new range.
+                    let grows_in_place = i == seen.0 && was == w && h > old[i];
+                    if was > 0.0 && i < anchor && !grows_in_place { lx.shift += h - old[i]; }
                     cache.heights[i] = h;
                 }
             }
