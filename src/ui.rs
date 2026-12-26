@@ -381,6 +381,9 @@ enum Action<S> {
     Outside(Dismiss<S>),
     /// A menu row: close its source popover, then run the action.
     MenuPick(Box<dyn Fn(&mut S)>, Option<Dismiss<S>>),
+    TextPick(popup::TextCommand),
+    /// Only a secondary click inside the painted highlight overrides the parent's menu.
+    Highlight(u64),
     /// A submenu row: (menu id, row) opens it.
     SubMenu(u64, usize),
     /// Secondary click: run the handler, or (`None`) open the context menu of view `.1`.
@@ -803,6 +806,7 @@ struct Painter<'a, S> {
     texts: &'a mut Vec<select::TextBox>,
     areas: &'a mut Vec<select::Area>,
     sel: Option<select::PaintSel>,
+    text_menus: bool,
     selection_action: Option<crate::view::SelectionAction<S>>,
     /// Inherited by text views: selectable area, link handler, highlight color.
     tctx: select::TextCtx<S>,
@@ -1222,7 +1226,7 @@ impl<S> Painter<'_, S> {
         let tbase = std::mem::take(&mut self.tbase);
         let mut st = v.style;
         // A disabled control keeps its place and tooltip but loses its tap, hover and press.
-        let disabled = st.disabled && (v.on_tap.is_some() || v.on_double_tap.is_some());
+        let disabled = st.disabled && (v.on_tap.is_some() || v.on_double_tap.is_some() || matches!(v.kind, Kind::TextField(_)));
         if disabled {
             (v.on_tap, v.on_double_tap) = (None, None);
             (st.hover, st.hover_fg) = (None, None);
@@ -2153,6 +2157,10 @@ pub struct Ui<S> {
     /// Window size of the last frame, for building the view outside a frame (copying).
     size: (f32, f32),
     open_menu: Option<u64>,
+    text_labels: Option<popup::TextLabelFn<S>>,
+    text_menu: Option<Box<popup::TextMenu>>,
+    /// An asynchronous runner must acknowledge a successful write before deleting text.
+    pub(crate) defer_menu_cut: bool,
     /// Where the open context menu was asked for.
     ctx_at: (f32, f32),
     menu_state: HashMap<u64, MenuState>,
@@ -2228,6 +2236,9 @@ impl<S: 'static> Ui<S> {
             sel: select::SelState::default(),
             size: (0.0, 0.0),
             open_menu: None,
+            text_labels: None,
+            text_menu: None,
+            defer_menu_cut: false,
             ctx_at: (0.0, 0.0),
             menu_state: HashMap::new(),
             menu_nav: Vec::new(),
@@ -2416,6 +2427,7 @@ impl<S: 'static> Ui<S> {
         }
         let mut lx = Lx { text: &mut self.text, look: &look, springs: &mut self.springs, frame: self.frame, resizing, along: None, menu: self.open_menu, tip: tip_show, shift: 0.0, tail_viewport: None };
         let root = layout(&view, (Some(size.0), Some(size.1)), &mut lx, 1);
+        let text_layer = self.text_menu.as_ref().map(|m| m.layer(&mut lx));
         self.list.cmds.clear();
         self.list.images.clear();
         let previous_fields = self.field_ids();
@@ -2469,6 +2481,7 @@ impl<S: 'static> Ui<S> {
             texts: &mut self.sel.texts,
             areas: &mut self.sel.areas,
             sel: paint_sel,
+            text_menus: self.text_labels.is_some(),
             selection_action: None,
             tctx: select::TextCtx::with_color(look.theme.color.selection),
             tbase: 0,
@@ -2489,6 +2502,14 @@ impl<S: 'static> Ui<S> {
         p.flush_layer_decorations();
         p.closing_modals();
         p.paint_layers();
+        if let (Some(menu), Some(layer)) = (&self.text_menu, text_layer) {
+            if menu.visible(&p) {
+                p.menu_nav.clear();
+                p.paint_layer(layer);
+            } else {
+                self.text_menu = None;
+            }
+        }
         match p.menu.take() {
             Some(menu) => {
                 p.paint_picker_menu(menu, size);
@@ -2594,7 +2615,7 @@ impl<S: 'static> Ui<S> {
         self.hits
             .iter()
             .rposition(|h| {
-                h.contains(pos) && matches!(h.action, Action::Scroll { .. }) == scroll && !matches!(h.action, Action::Secondary(..))
+                h.contains(pos) && matches!(h.action, Action::Scroll { .. }) == scroll && !matches!(h.action, Action::Secondary(..) | Action::Highlight(_))
             })
     }
 
@@ -2731,11 +2752,19 @@ impl<S: 'static> Ui<S> {
             let d = d.clone();
             // Only an explicitly marked select directly below this overlay may receive
             // the same click. Do not search through another control or modal backdrop.
-            let replacement=hit.and_then(|i|self.hits[..i].iter().rposition(|h|h.contains(pos)))
+            let replacement=hit.filter(|_| self.text_menu.is_none()).and_then(|i|self.hits[..i].iter().rposition(|h|h.contains(pos)))
                 .filter(|&i|matches!(self.hits[i].action,Action::SelectAnchor {open:false}));
             self.run_dismiss(d);
             self.ptr.pressed=None;
             if let Some(i)=replacement {self.blur();self.activate(i);}
+            return true;
+        }
+        // A menu press, including a disabled row or the panel padding, must not blur
+        // the field or clear the selection before the command runs on release.
+        if self.text_menu.is_some() {
+            if !hit.is_some_and(|i| matches!(self.hits[i].action, Action::TextPick(_))) {
+                self.ptr.pressed = None;
+            }
             return true;
         }
         self.ptr.bar = None;
@@ -2769,7 +2798,7 @@ impl<S: 'static> Ui<S> {
             }
             self.slide(i, pos.0);
             if matches!(self.hits[i].action, Action::Field(_)) {
-                self.field_press(i, pos);
+                self.field_press(i, pos, false);
             }
         }
         // A press anywhere else drops the selection; on an area it starts a new one. Touch
@@ -2971,6 +3000,7 @@ impl<S: 'static> Ui<S> {
                 self.open_menu = None;
             }
             Action::MenuPick(f, _) => f(&mut self.state),
+            &Action::TextPick(command) => self.pick_text_command(command),
             &Action::SubMenu(menu, row) => {
                 let st = self.menu_state.entry(menu).or_default();
                 st.hl = Some(row);
@@ -3006,14 +3036,22 @@ impl<S: 'static> Ui<S> {
         if text.is_empty() || text.chars().any(char::is_control) {
             return false;
         }
+        if self.focus.is_some() { self.text_menu = None; }
         self.field_type(text)
     }
 
     /// Editing / navigation key; Shift and the other modifiers come from
     /// [`set_modifiers`](Self::set_modifiers). Returns true if it was used.
     pub fn key(&mut self, key: KeyInput) -> bool {
+        if self.text_menu.is_some() && !matches!(key, KeyInput::Up | KeyInput::Down | KeyInput::Enter) {
+            self.text_menu = None;
+            if key == KeyInput::Escape { return true; }
+        }
         if let Some(used) = self.menu_key(key) {
             return used;
+        }
+        if self.text_menu.is_some() && key == KeyInput::Enter {
+            return true; // no row highlighted: don't submit the field underneath
         }
         match key {
             KeyInput::Escape if self.dismiss_top() => {

@@ -1,7 +1,7 @@
 //! Menus, popovers, tooltips, context menus and shortcuts in a chat-like window.
 //!
 //!   cargo run --release --example menus
-//!   cargo run --release --example menus -- --screenshot out.png [menu|effort|tooltip|add|profile|context]
+//!   cargo run --release --example menus -- --screenshot out.png [menu|effort|tooltip|add|profile|context|edit]
 
 use ruru::prelude::*;
 
@@ -323,7 +323,8 @@ fn view(s: &Demo, env: &Env) -> View<Demo> {
     .padding_xy(12.0, 8.0)
     .height(44.0);
     let body = vstack((
-        text("Right-click a chat on the left, open … at the top right, the avatar, + or the effort button. Keyboard: ↑↓ ←→ Enter Esc in menus; ⌘K, ⌘[ anywhere.")
+        text("Right-click a chat, a selection in this text or the input field. Open … at the top right, the avatar, + or the effort button. Use ↑↓ ←→ Enter Esc in menus.")
+            .selectable()
             .font_size(14.0)
             .line_height(1.5)
             .color(Color::WHITE.alpha(0.8)),
@@ -344,6 +345,13 @@ fn view(s: &Demo, env: &Env) -> View<Demo> {
         .shortcut(Shortcut::cmd('u'), |s: &mut Demo| s.add_open = true)
 }
 
+fn edit_labels(_: &Demo) -> TextMenuLabels {
+    TextMenuLabels {
+        cut: "Cut".into(), copy: "Copy".into(),
+        paste: "Paste".into(), select_all: "Select All".into(),
+    }
+}
+
 fn main() {
     let state = Demo { icons: Icons::new(), status: "—".into(), draft: String::new(), effort: 0.75, effort_open: false, add_open: false, pinned: false };
     #[cfg(not(target_arch = "wasm32"))]
@@ -352,6 +360,7 @@ fn main() {
         if let Some(i) = args.iter().position(|a| a == "--screenshot") {
             let scene = args.get(i + 2).cloned().unwrap_or_else(|| "menu".into());
             let mut ui = ruru::Ui::new(state, view);
+            ui.text_context_menu(edit_labels);
             ui.background = Some(BG);
             // Input sent before frame `n`, as a user would: the scene's anchors are at fixed places
             // in the 900×600 window.
@@ -377,6 +386,12 @@ fn main() {
                         ui.secondary_click((90.0, 100.0));
                     }
                     ("context", 3) => drop(ui.pointer_move((120.0, 135.0))),
+                    ("edit", 1) => {
+                        click(ui, (272.0, 529.0));
+                        ui.text_input("Edit this sentence");
+                        ui.key(ruru::KeyInput::SelectAll);
+                    }
+                    ("edit", 2) => { ui.secondary_click((290.0, 529.0)); }
                     _ => {}
                 }
                 if n > 0 {
@@ -387,5 +402,5 @@ fn main() {
             return;
         }
     }
-    App::new(state, view).title("ruru menus").size(900.0, 600.0).background(BG).run();
+    App::new(state, view).text_context_menu(edit_labels).title("ruru menus").size(900.0, 600.0).background(BG).run();
 }

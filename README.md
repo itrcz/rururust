@@ -74,6 +74,7 @@ cargo install wasm-bindgen-cli --version 0.2.130 --locked   # версия ка�
 | Тултип | `.tooltip("Back")`, `.tooltip_shortcut("Back", "⌘[")`, `.tooltip_with(view)`; место — `.tooltip_at(Placement::bottom().gap(2.0))` (по умолчанию снизу, зазор 6) — через 0.5 с покоя мыши (таймер, не кадры), соседний сразу; клик и уход прячут; ввод не перехватывает. Вид — из темы: `control.tip_background`, `tip_border`, `tip_text`, `tip_padding`, `tip_radius`, чип клавиш `tip_chip`, `tip_chip_padding`, `tip_chip_radius` |
 | Шорткаты | `.shortcut(Shortcut::cmd('k'), \|s\| ..)` на корне или поддереве; `.shift()` `.alt()`, `Shortcut::key('/')`; в поле ввода текстовые комбинации (обычные клавиши, Cmd+A/C/V/X/Z/Y) достаются полю. `.on_secondary(f)` — правый клик |
 | Selection action | `.selection_action("Ask in side chat", \|s, quote\| s.ask(quote))` on a selectable feed shows a floating action next to released text. The callback gets the original plain-text selection, including multiple rows, without using the clipboard. |
+| Контекстное меню текста | `App::text_context_menu(\|s\| TextMenuLabels { cut: …, copy: …, paste: …, select_all: … })` или `Ui::text_context_menu` включает меню по правому клику. В поле действуют те же команды, что и с клавиатуры. В `.secure()` вырезание и копирование недоступны, в `.disabled(true)` поле нельзя редактировать. В `.selectable()` клик по подсветке открывает копирование выделенного фрагмента, за её границами действует обычное меню. Пример в `examples/menus.rs`. |
 | Выделение текста | `.selectable()` на контейнере или `list` — текст внутри выделяется мышью (протяжка, двойной клик — слово, тройной — абзац, Shift+клик — продлить, протяжка к краю `scroll` — автоскролл) и копируется Cmd/Ctrl+C как plain text, Cmd/Ctrl+A — всё; одно выделение через строки ленивого списка, невидимые строки строятся только при копировании. `.selection_color(c)` — цвет подсветки (и в полях ввода) для поддерева; `.copy_as("- ")` — чем заменить текст поддерева при копировании (`""` — пропустить); `.copy_sep("\t")` — разделитель между детьми (по умолчанию `\n` в `vstack`, пробел в `hstack`, пустая строка между строками `list`); `ui.selection_text()`. `markdown()` выделяем сам: блоки через пустую строку, пункты списков с `- ` / `1. `, ячейки таблиц через таб: `scroll(list(n, 80.0, row).selectable().selection_color(Color::WHITE.alpha(0.22)))` |
 | Ссылки | `Span::new("docs").link(url).color(c)` — рука над ссылкой, подчёркивание при наведении; `.on_link(\|s, url\| ..)` на поддереве — свой обработчик, без него клик открывает http(s)/mailto в браузере (`WindowRequest::OpenUrl`); нажатие на ссылке, ушедшее дальше 4 pt, становится выделением. В `markdown()` ссылки живые |
 | Ввод текста | `text_field(value, placeholder, on_change)`: `.multiline()` / `.max_lines(n)` — растёт от 1 строки до `n`, дальше скролл; `.on_submit(f)` — Enter отправляет, Shift/Alt+Enter — перенос; `.plain()` — без своего фона, отступов и кольца фокуса (контейнер рисует приложение); `.font_size()`, `.line_height(k)` (строка поля = `round(кегль × k)`), `.letter_spacing(em)`, `.placeholder_color(c)`. Выделение мышью / Shift+стрелки / двойной и тройной клик / Cmd+A, слова — Alt/Ctrl+←→, Cmd+←→ — края строки, буфер обмена Cmd/Ctrl+C/X/V, undo/redo Cmd+Z / Shift+Cmd+Z, IME (preedit подчёркнут). Tab / Shift+Tab (`KeyInput::Tab` / `BackTab`) — следующее / предыдущее поле в порядке дерева по кругу, всё его содержимое выделяется; в открытой модалке или поповере — только его поля; на web Tab перехватывается, лишь пока фокус в поле ruru. `.secure()` — пароль/токен: на экране `•` (шейпится только маска), Copy/Cut не работают, Paste, undo и IME — да, слова Alt+←→ и двойной клик — до краёв / всё |
@@ -162,7 +163,10 @@ ruru = { version = "0.1", default-features = false, features = ["app"] }        
 (запасной путь для браузеров без WebGPU, ~1 МБ wasm). `Ui` не знает про окно: ему передают
 размер и события (`frame`, `pointer_down/move/up`, `wheel`, `key`, `text_input`, `set_modifiers`, `paste`,
 `ime_preedit`), он отдаёт `DrawList` и просьбы к окну в `ui.requests` (`DragWindow`, `Zoom`,
-`SetClipboard(текст)`, `OpenUrl(url)`); `ime_area()` — где показать окно IME. Фича `clipboard` (по умолчанию) —
+`SetClipboard(текст)`, `OpenUrl(url)`). При включённом меню текста свой раннер сразу после каждого события
+проверяет `ui.take_paste_request()`. Если вернулось `true`, до следующего события нужно прочитать буфер
+и передать текст в `ui.paste()`. Смена фокуса или выделения до проверки отменяет запрос.
+`ime_area()` — где показать окно IME. Фича `clipboard` (по умолчанию) —
 системный буфер на десктопе через `arboard` (+18 КБ к бинарнику); без неё буфер внутренний.
 
 Размер. wgpu подключён без своих фич по умолчанию: только фронтенд WGSL и бэкенды платформы — Metal на
@@ -201,8 +205,9 @@ macOS/iOS, DX12 + Vulkan на Windows, Vulkan + GLES на Linux/Android, WebGPU 
 - Поля ввода: в браузере нет IME и экранной клавиатуры (нет скрытого DOM-поля; символы, которые браузер
   вставляет не через `keydown`, — IME, эмодзи-панель, диктовка — теряются); буфер обмена в вебе работает
   через события `copy`/`cut`/`paste` (Chromium; Safari может их не присылать без DOM-выделения).
-  На Linux системный буфер — только X11 (под Wayland через XWayland). Нет тач-выделения (ручек),
-  контекстного меню, двунаправленного текста сверх того, что даёт cosmic-text.
+  В браузере «Вставить» из меню требует доступа к `navigator.clipboard.readText()`.
+  На Linux системный буфер — только X11 (под Wayland через XWayland). Нет тач-выделения (ручек)
+  и двунаправленного текста сверх того, что даёт cosmic-text.
 - Выделение текста в ленте (v1): только мышь — нет тач-выделения (long-press, ручки), протяжки по
   словам после двойного клика, Shift+стрелок; копируется только plain text (без rich/HTML); область —
   один `list` либо поддерево без списка (вложенные списки в одной области не поддержаны); картинки

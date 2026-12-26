@@ -1181,11 +1181,11 @@ impl<S> View<S> {
         self.style.opacity = o;
         self
     }
-    /// A `button`, `icon_button` or any view with `.on_tap()` that is unavailable: taps do
+    /// A `button`, `icon_button`, `text_field` or any view with `.on_tap()` that is unavailable: taps do
     /// nothing (and do not reach the views under it), there is no hover tint, press feedback
     /// or pointer cursor, and it is drawn at the theme's `control.disabled_opacity`. Its
-    /// `.tooltip()` still shows. Views without a tap handler (fields, toggles, sliders…)
-    /// ignore it. Same word as [`MenuItem::disabled`](crate::MenuItem::disabled).
+    /// `.tooltip()` still shows. Disabled fields cannot receive focus or edit commands.
+    /// Other views without a tap handler (toggles, sliders…) ignore it.
     ///
     /// ```ignore
     /// button("Connect", |s: &mut App| s.connect()).disabled(s.connecting)

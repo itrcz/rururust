@@ -64,7 +64,7 @@ pub use view::{
     ModalStyle, TextCursor, Truncate, View, Weight,
 };
 pub use view::{drawer, menu, rich_text, Env, Mods, SizeClass, Span, ViewFn};
-pub use ui::popup::{MenuItem, MenuStyle, Placement, Shortcut, ShortcutKey, Side};
+pub use ui::popup::{MenuItem, MenuStyle, Placement, Shortcut, ShortcutKey, Side, TextMenuLabels};
 #[cfg(feature = "markdown")]
 mod markdown;
 #[cfg(feature = "markdown")]
@@ -81,7 +81,7 @@ pub mod prelude {
     #[cfg(feature = "markdown")]
     pub use crate::{markdown, markdown_styled, markdown_with, MarkdownStyle};
     pub use crate::{drawer, rich_text, Env, Font, SizeClass, Span, TextStyle, Theme};
-    pub use crate::{menu, MenuItem, MenuStyle, Placement, Shortcut};
+    pub use crate::{menu, MenuItem, MenuStyle, Placement, Shortcut, TextMenuLabels};
     pub use crate::{link, spawn, Link, Task};
     #[cfg(any(not(target_arch = "wasm32"), feature = "app"))]
     pub use crate::sleep;

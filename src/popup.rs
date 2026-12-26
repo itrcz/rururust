@@ -242,8 +242,73 @@ impl From<Shortcut> for String {
 
 // ---------------------------------------------------------------- menu model
 
+/// Localized labels for [`Ui::text_context_menu`].
+#[derive(Clone, Debug)]
+pub struct TextMenuLabels {
+    pub cut: String,
+    pub copy: String,
+    pub paste: String,
+    pub select_all: String,
+}
+
+pub(super) type TextLabelFn<S> = Box<dyn Fn(&S) -> TextMenuLabels>;
+
+#[derive(Clone, Copy)]
+pub(crate) enum TextCommand {
+    Key(KeyInput),
+    Paste,
+}
+
+enum TextTarget {
+    Field { id: u64, copy: bool },
+    Selection(u64),
+}
+
+pub(super) struct TextMenu {
+    target: TextTarget,
+    labels: TextMenuLabels,
+    at: (f32, f32),
+}
+
+const TEXT_MENU: u64 = 0x5445_5854_4D45_4E55;
+
+impl TextMenu {
+    pub(super) fn layer<S>(&self, lx: &mut Lx) -> Layer<S> {
+        let row = |label: &String, cmd, key| MenuItem::new(ItemKind::Text(cmd), label.clone()).shortcut(Shortcut::cmd(key));
+        let copy = row(&self.labels.copy, TextCommand::Key(KeyInput::Copy), 'c');
+        let items = match self.target {
+            TextTarget::Selection(_) => vec![copy],
+            TextTarget::Field { copy: enabled, .. } => vec![
+                row(&self.labels.cut, TextCommand::Key(KeyInput::Cut), 'x').enabled(enabled),
+                copy.enabled(enabled),
+                row(&self.labels.paste, TextCommand::Paste, 'v'),
+                MenuItem::separator(),
+                row(&self.labels.select_all, TextCommand::Key(KeyInput::SelectAll), 'a'),
+            ],
+        };
+        let view = crate::menu(items);
+        let node = crate::layout::layout(&view, (None, None), lx, TEXT_MENU);
+        Layer {
+            id: TEXT_MENU, view, node, anchor: Rect::new(self.at.0, self.at.1, 0.0, 0.0),
+            placement: Placement::bottom().start().gap(2.0), open: true,
+            kind: LayerKind::Popover(Dismiss::Text), fg: lx.look.theme.color.text,
+        }
+    }
+
+    /// A field or selection that disappeared or moved behind another modal no longer owns a menu.
+    pub(super) fn visible<S>(&self, p: &Painter<'_, S>) -> bool {
+        p.hits.iter().rev()
+            .take_while(|h| !matches!(h.action, Action::Block(_) | Action::Outside(_)))
+            .any(|h| match self.target {
+                TextTarget::Field { id, .. } => p.focus == Some(id) && h.id == id && matches!(h.action, Action::Field(_)),
+                TextTarget::Selection(area) => p.focus.is_none() && matches!(h.action, Action::Highlight(a) if a == area),
+            })
+    }
+}
+
 pub(crate) enum ItemKind<S> {
     Action(Box<dyn Fn(&mut S)>),
+    Text(TextCommand),
     Submenu(Vec<MenuItem<S>>),
     Separator,
     Section,
@@ -329,7 +394,7 @@ impl<S> MenuItem<S> {
         self
     }
     fn selectable(&self) -> bool {
-        !self.disabled && matches!(self.kind, ItemKind::Action(_) | ItemKind::Submenu(_))
+        !self.disabled && matches!(self.kind, ItemKind::Action(_) | ItemKind::Text(_) | ItemKind::Submenu(_))
     }
 }
 
@@ -473,6 +538,7 @@ pub(crate) fn layout_menu<S>(items: &[MenuItem<S>], st: &MenuStyle, lx: &mut Lx,
 pub(crate) enum Dismiss<S> {
     /// Opened by the framework (`.menu()`, `.context_menu()`): clear `Ui::open_menu`.
     Managed,
+    Text,
     App(Rc<dyn Fn(&mut S)>),
 }
 
@@ -480,6 +546,7 @@ impl<S> Clone for Dismiss<S> {
     fn clone(&self) -> Self {
         match self {
             Dismiss::Managed => Dismiss::Managed,
+            Dismiss::Text => Dismiss::Text,
             Dismiss::App(f) => Dismiss::App(f.clone()),
         }
     }
@@ -562,7 +629,7 @@ impl<S> Painter<'_, S> {
         }
     }
 
-    fn paint_layer(&mut self, l: Layer<S>) {
+    pub(super) fn paint_layer(&mut self, l: Layer<S>) {
         let t = self.fade(l.id, if l.open { 1.0 } else { 0.0 });
         if !l.open && t <= 0.004 {
             return;
@@ -602,7 +669,7 @@ impl<S> Painter<'_, S> {
         };
         let saved = std::mem::replace(&mut self.layer, ctx);
         let tctx = std::mem::replace(&mut self.tctx, TextCtx::with_color(self.look.theme.color.selection));
-        let (nh, nz) = (self.hits.len(), self.zones.len());
+        let (nh, nz, nn) = (self.hits.len(), self.zones.len(), self.menu_nav.len());
         self.tbase = 0;
         self.paint(l.view, &l.node, (x - l.node.pos.0, y - l.node.pos.1), xf, l.id);
         self.flush_layer_decorations();
@@ -610,6 +677,7 @@ impl<S> Painter<'_, S> {
             // Tooltips and closing layers never take input.
             self.hits.truncate(nh);
             self.zones.truncate(nz);
+            self.menu_nav.truncate(nn);
         }
         self.tctx = tctx;
         self.layer = saved;
@@ -777,6 +845,10 @@ impl<S> Painter<'_, S> {
                     let srow = xf.rect(row);
                     self.zones.push(Zone { id: rid, rect: srow, round: NO_ROUND, cursor: None, blocks: false, tip: false });
                     match kind {
+                        ItemKind::Text(cmd) if enabled => {
+                            self.hits.push(Hit { id: rid, rect: srow, round: NO_ROUND, action: Action::TextPick(cmd) });
+                            nav.push((rid, Nav::Act));
+                        }
                         ItemKind::Action(f) if enabled => {
                             self.hits.push(Hit { id: rid, rect: srow, round: NO_ROUND, action: Action::MenuPick(f, if it.keep_open {None}else{self.layer.dismiss.clone()}) });
                             nav.push((rid, Nav::Act));
@@ -835,9 +907,42 @@ impl<S> LayerCtx<S> {
 // ---------------------------------------------------------------- input
 
 impl<S: 'static> Ui<S> {
+    /// Enable editing menus on fields and Copy on highlighted [`View::selectable`] text.
+    /// The callback runs on each secondary click that opens one of these menus.
+    pub fn text_context_menu(&mut self, labels: impl Fn(&S) -> TextMenuLabels + 'static) {
+        self.text_labels = Some(Box::new(labels));
+    }
+
+    fn open_text_menu(&mut self, target: TextTarget, at: (f32, f32)) -> bool {
+        let Some(labels) = &self.text_labels else { return false };
+        self.springs.remove(&(TEXT_MENU, slot::FADE));
+        self.menu_state.remove(&TEXT_MENU);
+        self.text_menu = Some(Box::new(TextMenu { target, labels: labels(&self.state), at }));
+        true
+    }
+
+    pub(super) fn pick_text_command(&mut self, cmd: TextCommand) {
+        let Some(menu) = self.text_menu.take() else { return };
+        match menu.target {
+            TextTarget::Field { id, .. } if self.focus != Some(id) => return,
+            TextTarget::Selection(area) if self.focus.is_some() || !self.sel.sel.as_ref().is_some_and(|s| s.area == area) => return,
+            _ => {}
+        }
+        match cmd {
+            TextCommand::Key(KeyInput::Cut) if self.defer_menu_cut => {
+                if self.can_copy_field() {
+                    self.request_clipboard(super::edit::ClipboardEdit::Cut);
+                }
+            }
+            TextCommand::Key(key) => { self.key(key); }
+            TextCommand::Paste => self.request_clipboard(super::edit::ClipboardEdit::Paste),
+        }
+    }
+
     pub(super) fn run_dismiss(&mut self, d: Dismiss<S>) {
         match d {
             Dismiss::Managed => self.open_menu = None,
+            Dismiss::Text => self.text_menu = None,
             Dismiss::App(f) => f(&mut self.state),
         }
     }
@@ -870,6 +975,17 @@ impl<S: 'static> Ui<S> {
                     return true;
                 }
                 Action::Block(_) | Action::Swallow => return false,
+                Action::Field(_) if self.text_labels.is_some() => {
+                    let id = self.hits[i].id;
+                    if self.focus != Some(id) { self.blur(); }
+                    self.sel.clear();
+                    self.field_press(i, pos, true);
+                    return self.open_text_menu(TextTarget::Field { id, copy: self.can_copy_field() }, pos);
+                }
+                &Action::Highlight(area) if self.text_labels.is_some() && self.focus.is_none()
+                    && self.sel.sel.as_ref().is_some_and(|s| s.area == area && s.anchor != s.focus) => {
+                    return self.open_text_menu(TextTarget::Selection(area), pos);
+                }
                 Action::Secondary(Some(f), _) => {
                     f(&mut self.state);
                     return true;

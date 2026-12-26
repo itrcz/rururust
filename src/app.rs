@@ -4,6 +4,8 @@ use crate::render::Renderer;
 use crate::theme::Theme;
 use crate::types::Color;
 use crate::ui::{KeyInput, Ui, WheelPhase, WindowRequest};
+#[cfg(target_arch = "wasm32")]
+use crate::ui::edit::ClipboardEdit;
 use crate::view::{Cursor, Mods, ViewFn};
 use crate::ShortcutKey;
 use std::cell::RefCell;
@@ -148,6 +150,19 @@ impl<S: 'static> App<S> {
     /// Other platforms currently retain the configuration without creating a menu.
     pub fn native_menu(mut self, menu: impl Fn(&S) -> Vec<crate::NativeMenu> + 'static, action: impl Fn(&mut S, u32) + 'static) -> Self {
         self.native_menu = Some((Box::new(menu), Box::new(action)));
+        self
+    }
+    /// Enable a secondary-click menu in text fields and on selected read-only text.
+    /// Labels are taken from the current state when the menu opens.
+    ///
+    /// ```ignore
+    /// App::new(state, view).text_context_menu(|_| TextMenuLabels {
+    ///     cut: "Cut".into(), copy: "Copy".into(),
+    ///     paste: "Paste".into(), select_all: "Select All".into(),
+    /// }).run();
+    /// ```
+    pub fn text_context_menu(mut self, labels: impl Fn(&S) -> crate::TextMenuLabels + 'static) -> Self {
+        self.ui.text_context_menu(labels);
         self
     }
     pub fn title(mut self, t: impl Into<String>) -> Self {
@@ -511,6 +526,8 @@ struct Clipboard {
     #[cfg(target_arch = "wasm32")]
     inbox: Rc<RefCell<Vec<WebClip>>>,
     #[cfg(target_arch = "wasm32")]
+    clipboard_proxy: winit::event_loop::EventLoopProxy<Wake>,
+    #[cfg(target_arch = "wasm32")]
     shared: String,
     /// The `.selectable()` selection `shared` was taken from: its text is only rebuilt when
     /// the selection changes, since that builds the view.
@@ -521,7 +538,8 @@ struct Clipboard {
 #[cfg(target_arch = "wasm32")]
 enum WebClip {
     Paste(String),
-    Cut,
+    Menu(Rc<ClipboardEdit>, Option<String>),
+    Cut(String),
 }
 
 impl Clipboard {
@@ -537,8 +555,8 @@ impl Clipboard {
                 a.borrow_mut().push(WebClip::Paste(t));
                 let _ = pa.send_event(Wake);
             });
-            let on_cut = Closure::<dyn FnMut()>::new(move || {
-                b.borrow_mut().push(WebClip::Cut);
+            let on_cut = Closure::<dyn FnMut(String)>::new(move |text: String| {
+                b.borrow_mut().push(WebClip::Cut(text));
                 let _ = pb.send_event(Wake);
             });
             clip_install(&on_paste, &on_cut);
@@ -551,6 +569,8 @@ impl Clipboard {
             sys: None,
             #[cfg(target_arch = "wasm32")]
             inbox,
+            #[cfg(target_arch = "wasm32")]
+            clipboard_proxy: event_loop.create_proxy(),
             #[cfg(target_arch = "wasm32")]
             shared: String::new(),
             #[cfg(target_arch = "wasm32")]
@@ -572,7 +592,7 @@ impl Clipboard {
             let _ = c.set_text(text.clone());
         }
         #[cfg(target_arch = "wasm32")]
-        clip_write(&text);
+        clip_copy(&text);
         self.local = text;
     }
 
@@ -595,8 +615,12 @@ let sel = "";
 let field = false;
 export function clip_selection(s) { sel = s; }
 export function clip_field_focus(on) { field = on; }
-export function clip_write(s) {
-  try { navigator.clipboard.writeText(s).catch(() => {}); } catch (_) {}
+export function clip_copy(s) { void clip_write(s); }
+export async function clip_write(s) {
+  try { await navigator.clipboard.writeText(s); return true; } catch (_) { return false; }
+}
+export async function clip_read() {
+  try { return await navigator.clipboard.readText(); } catch (_) { return ""; }
 }
 export function clip_install(onPaste, onCut) {
   window.addEventListener("keydown", (e) => {
@@ -611,7 +635,7 @@ export function clip_install(onPaste, onCut) {
     return true;
   };
   document.addEventListener("copy", (e) => { give(e); });
-  document.addEventListener("cut", (e) => { if (give(e)) onCut(); });
+  document.addEventListener("cut", (e) => { if (give(e)) onCut(sel); });
   document.addEventListener("paste", (e) => {
     const t = e.clipboardData && e.clipboardData.getData("text/plain");
     if (t) { e.preventDefault(); onPaste(t); }
@@ -621,8 +645,10 @@ export function clip_install(onPaste, onCut) {
 extern "C" {
     fn clip_selection(s: &str);
     fn clip_field_focus(on: bool);
-    fn clip_write(s: &str);
-    fn clip_install(on_paste: &wasm_bindgen::closure::Closure<dyn FnMut(String)>, on_cut: &wasm_bindgen::closure::Closure<dyn FnMut()>);
+    fn clip_copy(s: &str);
+    async fn clip_write(s: &str) -> wasm_bindgen::JsValue;
+    async fn clip_read() -> wasm_bindgen::JsValue;
+    fn clip_install(on_paste: &wasm_bindgen::closure::Closure<dyn FnMut(String)>, on_cut: &wasm_bindgen::closure::Closure<dyn FnMut(String)>);
 }
 
 /// Opens a link in the default browser / mail app. The URL comes from content (markdown), so
@@ -654,6 +680,8 @@ fn open_url(url: &str) {
 
 impl<S: 'static> Runner<S> {
     fn new(#[allow(unused_mut)] mut app: App<S>, event_loop: &EventLoop<Wake>, visible: bool) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        { app.ui.defer_menu_cut = true; }
         #[cfg(not(target_arch = "wasm32"))]
         let companions = std::mem::take(&mut app.companions).into_iter().map(|c| c.start(event_loop)).collect();
         Self {
@@ -747,6 +775,29 @@ impl<S: 'static> Runner<S> {
                 WindowRequest::SetClipboard(t) => self.clipboard.set(t),
                 WindowRequest::OpenUrl(url) => open_url(&url),
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.app.ui.take_paste_request() {
+            self.app.ui.paste(&self.clipboard.get());
+        }
+        // A permission prompt can outlive the selection. Only a successful cut
+        // acknowledges the exact text that the browser put on the clipboard.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(target) = self.app.ui.begin_clipboard_edit() {
+            let inbox = self.clipboard.inbox.clone();
+            let proxy = self.clipboard.clipboard_proxy.clone();
+            let cut = matches!(*target, ClipboardEdit::Cut).then(|| self.app.ui.selection_text()).flatten();
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = match *target {
+                    ClipboardEdit::Paste => clip_read().await.as_string(),
+                    ClipboardEdit::Cut => match cut {
+                        Some(text) if clip_write(&text).await.as_bool() == Some(true) => Some(text),
+                        _ => None,
+                    },
+                };
+                inbox.borrow_mut().push(WebClip::Menu(target, result));
+                let _ = proxy.send_event(Wake);
+            });
         }
         let ui = &self.app.ui;
         if ui.has_focus() != self.ime.0 {
@@ -1004,7 +1055,8 @@ impl<S: 'static> ApplicationHandler<Wake> for Runner<S> {
             for c in clips {
                 used |= match c {
                     WebClip::Paste(t) => self.app.ui.paste(&t),
-                    WebClip::Cut => self.app.ui.key(KeyInput::Cut),
+                    WebClip::Menu(target, result) => self.app.ui.finish_clipboard_edit(target, result),
+                    WebClip::Cut(t) => self.app.ui.remove_copied_text(&t),
                 };
             }
             if used {

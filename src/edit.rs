@@ -13,6 +13,7 @@ use crate::view::{Fill, Kind, Mods, Style, View};
 use crate::KeyInput;
 use std::borrow::Cow;
 use std::ops::Range;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 use web_time::Instant;
 
@@ -283,6 +284,11 @@ struct Snap {
     anchor: usize,
 }
 
+pub(crate) enum ClipboardEdit {
+    Paste,
+    Cut,
+}
+
 /// Editing state of the focused field. There is one per `Ui`: only one field has focus.
 #[derive(Default)]
 pub(crate) struct Editor {
@@ -312,6 +318,9 @@ pub(crate) struct Editor {
     /// The field's value in the hit list is out of date (after a submit) until the next paint.
     stale: bool,
     ime_area: Option<Rect>,
+    clipboard_edit: Option<ClipboardEdit>,
+    /// Identity survives a repaint, never a new edit, selection or focus session.
+    clipboard_target: Option<Rc<ClipboardEdit>>,
 }
 
 impl Editor {
@@ -323,8 +332,13 @@ impl Editor {
         self.caret == self.anchor
     }
     fn touched(&mut self) {
+        self.cancel_clipboard();
         self.blink_at = Some(Instant::now());
         self.reveal = true;
+    }
+    fn cancel_clipboard(&mut self) {
+        self.clipboard_edit = None;
+        self.clipboard_target = None;
     }
     fn clamp(&mut self, v: &str) {
         self.caret = floor_char(v, self.caret);
@@ -385,9 +399,63 @@ impl<S: 'static> Ui<S> {
         h.value.get(r).filter(|t| !t.is_empty()).map(str::to_string)
     }
 
-    /// Pastes `text` into the focused field, replacing the selection. Returns true if used.
+    /// Pastes nonempty `text` into the focused field, replacing the selection. Returns true if used.
     pub fn paste(&mut self, text: &str) -> bool {
+        if text.is_empty() { return false; }
+        if self.focus.is_some() { self.text_menu = None; }
         self.insert(text, Group::Single)
+    }
+
+    /// Custom runners: call after each input event, alongside draining [`Ui::requests`].
+    /// If true, read the clipboard and call [`Ui::paste`] synchronously before the next
+    /// event. A focus or selection change before polling cancels the request. The built-in
+    /// runner also handles browsers where reading the clipboard is asynchronous.
+    pub fn take_paste_request(&mut self) -> bool {
+        if !matches!(self.ed.clipboard_edit, Some(ClipboardEdit::Paste)) { return false; }
+        self.ed.clipboard_edit = None;
+        self.clipboard_available()
+    }
+
+    pub(super) fn request_clipboard(&mut self, edit: ClipboardEdit) {
+        self.ed.cancel_clipboard();
+        self.ed.clipboard_edit = Some(edit);
+    }
+
+    fn clipboard_available(&self) -> bool {
+        self.text_menu.is_none() && self.clipboard_field_active()
+    }
+
+    fn clipboard_field_active(&self) -> bool {
+        !self.ed.stale && self.field_index().is_some_and(|i| i >= self.active_field_start())
+    }
+
+    #[cfg(any(test, all(feature = "app", target_arch = "wasm32")))]
+    pub(crate) fn begin_clipboard_edit(&mut self) -> Option<Rc<ClipboardEdit>> {
+        let edit = self.ed.clipboard_edit.take()?;
+        if !self.clipboard_available() { return None; }
+        let target = Rc::new(edit);
+        self.ed.clipboard_target = Some(target.clone());
+        Some(target)
+    }
+
+    #[cfg(any(test, all(feature = "app", target_arch = "wasm32")))]
+    pub(crate) fn finish_clipboard_edit(&mut self, target: Rc<ClipboardEdit>, result: Option<String>) -> bool {
+        if !self.ed.clipboard_target.as_ref().is_some_and(|t| Rc::ptr_eq(t, &target)) { return false; }
+        self.ed.clipboard_target = None;
+        let Some(text) = result else { return false };
+        match *target {
+            ClipboardEdit::Paste => self.clipboard_available() && self.paste(&text),
+            ClipboardEdit::Cut => self.text_menu.is_none() && self.remove_copied_text(&text),
+        }
+    }
+
+    #[cfg(any(test, all(feature = "app", target_arch = "wasm32")))]
+    pub(crate) fn remove_copied_text(&mut self, text: &str) -> bool {
+        // A browser cut event already copied the selection. Like a key press it
+        // dismisses the field's menu, but a delayed menu write above must not.
+        if !self.clipboard_field_active() || self.selection_text().as_deref() != Some(text) { return false; }
+        self.text_menu = None;
+        self.insert("", Group::Single)
     }
 
     /// IME composition in progress (shown underlined at the caret, not yet in the value);
@@ -421,6 +489,10 @@ impl<S: 'static> Ui<S> {
         }
     }
 
+    pub(super) fn can_copy_field(&self) -> bool {
+        !self.ed.range().is_empty() && self.field_hit().is_some_and(|h| !h.secure)
+    }
+
     /// Shapes the field's current value (it may have changed since the frame) and returns
     /// the text key plus the press position in text coordinates.
     fn shaped(&mut self, i: usize, pos: (f32, f32)) -> (u64, (f32, f32)) {
@@ -430,6 +502,7 @@ impl<S: 'static> Ui<S> {
     }
 
     pub(super) fn blur(&mut self) -> bool {
+        self.ed.cancel_clipboard();
         self.ed.preedit = None;
         if let Some(i) = self.field_index() {
             if let Action::Field(h) = &self.hits[i].action {
@@ -466,11 +539,18 @@ impl<S: 'static> Ui<S> {
         self.ed.touched();
     }
 
-    /// Tab / Shift+Tab: the next / previous field in paint order, wrapping around. Only the
-    /// fields above the topmost modal scrim or popover take part, so focus never lands behind
-    /// a dialog. As in AppKit, the field it lands in has its whole text selected.
+    /// The text menu itself is over its active field. Other popovers and modal
+    /// scrims block access to the fields underneath, even without autofocus.
+    fn active_field_start(&self) -> usize {
+        self.hits.iter().rposition(|h| matches!(h.action,
+            Action::Outside(super::Dismiss::Managed | super::Dismiss::App(_)) | Action::Block(_)
+        )).map_or(0, |i| i + 1)
+    }
+
+    /// Tab / Shift+Tab: the next / previous field in paint order, wrapping around.
+    /// As in AppKit, the field it lands in has its whole text selected.
     pub(super) fn focus_step(&mut self, forward: bool) -> bool {
-        let start = self.hits.iter().rposition(|h| matches!(h.action, Action::Outside(_) | Action::Block(_))).map_or(0, |i| i + 1);
+        let start = self.active_field_start();
         let fields: Vec<usize> = (start..self.hits.len()).filter(|&i| matches!(self.hits[i].action, Action::Field(_))).collect();
         let n = fields.len();
         if n == 0 {
@@ -487,7 +567,7 @@ impl<S: 'static> Ui<S> {
         true
     }
 
-    pub(super) fn field_press(&mut self, i: usize, pos: (f32, f32)) {
+    pub(super) fn field_press(&mut self, i: usize, pos: (f32, f32), secondary: bool) {
         let id = self.hits[i].id;
         let entering = self.focus != Some(id);
         let now = Instant::now();
@@ -500,8 +580,8 @@ impl<S: 'static> Ui<S> {
             Some((t, p, n)) if (now - t).as_secs_f32() < DOUBLE_CLICK && (p.0 - pos.0).abs() < 4.0 && (p.1 - pos.1).abs() < 4.0 => n % 3 + 1,
             _ => 1,
         };
-        let n = if self.ptr.touch { 1 } else { n };
-        self.ed.click = Some((now, pos, n));
+        let n = if self.ptr.touch || secondary { 1 } else { n };
+        self.ed.click = (!secondary).then_some((now, pos, n));
         let (key, at) = self.shaped(i, pos);
         let Action::Field(h) = &self.hits[i].action else { return };
         if entering { if let Some(f) = &h.on_focus { f(&mut self.state); } }
@@ -509,6 +589,14 @@ impl<S: 'static> Ui<S> {
         if self.ed.known.as_deref() != Some(h.value.as_str()) {
             self.ed.known = Some(h.value.clone());
             (self.ed.undo.clear(), self.ed.redo.clear());
+        }
+        // A right click inside the highlight keeps both ends, including a reversed
+        // selection. Outside it the insertion point follows the pointer.
+        if secondary && !entering && !self.ed.range().is_empty() {
+            let range = self.ed.range();
+            let mut rows = Vec::new();
+            self.text.range_rects(key, to_shown(&h.value, secure, range.start)..to_shown(&h.value, secure, range.end), &mut rows);
+            if rows.iter().any(|r| r.contains(at.0, at.1)) { return; }
         }
         let idx = from_shown(&h.value, secure, self.text.hit(key, at.0, at.1)).min(len);
         let unit = match n {
@@ -520,7 +608,7 @@ impl<S: 'static> Ui<S> {
         };
         match &unit {
             Some(u) => (self.ed.anchor, self.ed.caret) = (u.start, u.end),
-            None if self.ed.mods.shift => self.ed.caret = idx,
+            None if self.ed.mods.shift && !secondary => self.ed.caret = idx,
             None => (self.ed.anchor, self.ed.caret) = (idx, idx),
         }
         if entering && h.select_on_focus { (self.ed.anchor,self.ed.caret) = (0,len); }
@@ -761,7 +849,7 @@ impl<S: 'static> Ui<S> {
 
 impl<S> Painter<'_, S> {
     pub(super) fn paint_field(&mut self, f: Field<S>, st: &Style, r: Rect, sr: Rect, xf: Xf, id: u64) {
-        let focused = self.focus == Some(id);
+        let focused = !st.disabled && self.focus == Some(id);
         if !f.plain {
             // A thin ring that fades in without overshoot.
             let k = self.crisp(id, super::slot::FOCUS, if focused { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
@@ -789,7 +877,7 @@ impl<S> Painter<'_, S> {
                     (ed.undo.clear(), ed.redo.clear());
                     ed.caret = f.value.len(); // to the end, as after typing
                     ed.anchor = ed.caret;
-                    ed.reveal = true;
+                    ed.touched();
                 }
                 ed.known = Some(f.value.clone());
             }
@@ -836,7 +924,7 @@ impl<S> Painter<'_, S> {
         let sel = ed.range();
         if focused && !sel.is_empty() && pre.is_none() {
             let shown_sel = to_shown(&f.value, secure, sel.start)..to_shown(&f.value, secure, sel.end);
-            self.paint_selection(&cxf, key_v, shown_sel, origin);
+            self.paint_selection(&cxf, key_v, shown_sel, origin, None);
         }
         if f.value.is_empty() && pre.is_none() {
             let (key_p, size_p) = self.text.measure(&spec(&f.placeholder, f.size, f.line_height, f.tracking, f.weight), wrap);
@@ -860,6 +948,7 @@ impl<S> Painter<'_, S> {
                 self.fill(&cxf, bar, 1.0, Fill::Solid(self.look.theme.color.accent), None);
             }
         }
+        if st.disabled { return; }
         self.hit(
             &xf,
             id,
@@ -883,5 +972,86 @@ impl<S> Painter<'_, S> {
                 secure,
             })),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::*;
+
+    type State = (String, bool);
+    const SIZE: (f32, f32) = (400.0, 400.0);
+    const AT: (f32, f32) = (74.0, 23.0);
+
+    fn selected_field() -> Ui<State> {
+        let mut ui = Ui::new(("alpha beta".to_owned(), false), |s: &State| zstack((
+            text_field(&s.0, "", |s: &mut State, v| s.0 = v).size(280.0, 46.0).place(Align::Start, Align::Start),
+            modal(s.1, |s: &mut State| s.1 = false, text("Dialog")),
+        )).fill());
+        ui.defer_menu_cut = true;
+        ui.text_context_menu(|_| TextMenuLabels {
+            cut: "Cut".into(), copy: "Copy".into(), paste: "Paste".into(), select_all: "Select All".into(),
+        });
+        ui.frame(SIZE);
+        for _ in 0..2 {
+            ui.pointer_down(AT, false);
+            ui.pointer_up(AT);
+        }
+        ui
+    }
+
+    #[test]
+    fn browser_cut_dismisses_the_menu_but_a_late_write_does_not() {
+        let mut ui = selected_field();
+        ui.request_clipboard(ClipboardEdit::Cut);
+        let pending = ui.begin_clipboard_edit().unwrap();
+        assert!(ui.secondary_click(AT));
+        ui.frame(SIZE);
+        assert!(!ui.finish_clipboard_edit(pending, Some("beta".into())));
+        assert!(!ui.remove_copied_text("other"));
+        assert!(ui.text_menu.is_some());
+        assert!(ui.remove_copied_text("beta"));
+        assert!(ui.text_menu.is_none() && ui.has_focus());
+        assert!(ui.requests.is_empty());
+        assert_eq!(ui.state.0, "alpha ");
+        ui.key(KeyInput::Undo);
+        assert_eq!(ui.state.0, "alpha beta");
+    }
+
+    #[test]
+    fn async_menu_edits_require_success_and_an_uncovered_unchanged_field() {
+        let mut ui = selected_field();
+        let start = |ui: &mut Ui<State>, row| {
+            ui.frame(SIZE);
+            assert!(ui.secondary_click(AT));
+            ui.frame(SIZE);
+            for _ in 0..row { ui.key(KeyInput::Down); }
+            ui.key(KeyInput::Enter);
+            assert_eq!(ui.selection_text().as_deref(), Some("beta"));
+            ui.begin_clipboard_edit().expect("pending command")
+        };
+        let denied = start(&mut ui, 1);
+        assert!(!ui.finish_clipboard_edit(denied, None));
+        for row in [1, 3] {
+            let target = start(&mut ui, row);
+            ui.state.1 = true;
+            ui.frame(SIZE);
+            assert!(ui.has_focus(), "dialog did not steal focus");
+            let result = if row == 1 { "beta" } else { "new" };
+            assert!(!ui.finish_clipboard_edit(target, Some(result.into())));
+            assert_eq!(ui.state.0, "alpha beta");
+            ui.state.1 = false;
+        }
+        let stale = start(&mut ui, 1);
+        ui.text_input("changed");
+        ui.key(KeyInput::Undo);
+        assert!(!ui.finish_clipboard_edit(stale, Some("beta".into())));
+        let cut = start(&mut ui, 1);
+        assert!(ui.finish_clipboard_edit(cut, Some("beta".into())));
+        assert_eq!(ui.state.0, "alpha ");
+        assert!(ui.requests.is_empty(), "a completed write must not run twice");
+        ui.key(KeyInput::Undo);
+        assert_eq!(ui.state.0, "alpha beta");
     }
 }

@@ -253,12 +253,16 @@ impl<S> Painter<'_, S> {
     /// Selection highlight, I-beam and link areas of a text view; called before its glyphs.
     /// Highlights the bytes `range` of the shaped text `key` whose origin is the local point
     /// `at`, in the subtree's selection color: selected text in fields and `.selectable()`.
-    pub(super) fn paint_selection(&mut self, xf: &Xf, key: u64, range: std::ops::Range<usize>, at: (f32, f32)) {
+    pub(super) fn paint_selection(&mut self, xf: &Xf, key: u64, range: std::ops::Range<usize>, at: (f32, f32), area: Option<u64>) {
         let mut rects = Vec::new();
         self.text.range_rects(key, range, &mut rects);
         let (color, radius) = (self.tctx.color, self.look.theme.control.selection_radius);
         for q in rects {
-            self.fill(xf, Rect::new(at.0 + q.x, at.1 + q.y, q.w, q.h), radius, Fill::Solid(color), None);
+            let r = Rect::new(at.0 + q.x, at.1 + q.y, q.w, q.h);
+            self.fill(xf, r, radius, Fill::Solid(color), None);
+            if let Some(area) = area.filter(|_| self.text_menus) {
+                self.hit(xf, area ^ SEL_SALT, xf.rect(r), Action::Highlight(area));
+            }
         }
     }
 
@@ -275,7 +279,7 @@ impl<S> Painter<'_, S> {
                     let len = shaped_text(spans, content).len();
                     let a = if s.lo.at() == me { s.lo.byte as usize } else { 0 };
                     let b = if s.hi.at() == me { (s.hi.byte as usize).min(len) } else { len };
-                    self.paint_selection(xf, key, a..b, at);
+                    self.paint_selection(xf, key, a..b, at, Some(area));
                 }
             }
             // One id for all texts of an area: moving between them costs no frame.

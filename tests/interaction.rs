@@ -2003,6 +2003,231 @@ fn secondary_click_opens_the_context_menu_at_the_pointer() {
     assert_eq!(ui.state.sec, 1);
 }
 
+fn enable_text_menu<S: 'static>(ui: &mut Ui<S>) {
+    ui.text_context_menu(|_| TextMenuLabels {
+        cut: "Вырезать".into(), copy: "Копировать".into(),
+        paste: "Вставить".into(), select_all: "Выделить всё".into(),
+    });
+}
+
+#[test]
+fn text_context_menu_edits_the_selected_word_without_blurring() {
+    use ruru::WindowRequest::SetClipboard;
+    let mut ui = chat(false);
+    ui.text_input("alpha beta gamma");
+    ui.frame(W);
+    let at = (74.0, 23.0);
+    click(&mut ui, at);
+    click(&mut ui, at);
+    assert_eq!(ui.selection_text().as_deref(), Some("beta"));
+    assert!(!ui.secondary_click(at), "off by default");
+    enable_text_menu(&mut ui);
+    assert!(ui.secondary_click(at));
+    ui.frame(W);
+    assert!(ui.key(KeyInput::Escape));
+    ui.frame(W);
+    assert_eq!(ui.selection_text().as_deref(), Some("beta"));
+    assert!(ui.secondary_click(at));
+    ui.frame(W);
+    click(&mut ui, (100.0, 68.0)); // Copy
+    assert_eq!(std::mem::take(&mut ui.requests), [SetClipboard("beta".into())]);
+    assert_eq!(ui.state.draft, "alpha beta gamma");
+    ui.frame(W);
+    assert!(ui.secondary_click(at));
+    ui.frame(W);
+    click(&mut ui, (100.0, 41.0)); // Cut
+    assert_eq!(std::mem::take(&mut ui.requests), [SetClipboard("beta".into())]);
+    assert_eq!(ui.state.draft, "alpha  gamma");
+    assert!(ui.key(KeyInput::Undo));
+    assert_eq!(ui.selection_text().as_deref(), Some("beta"));
+    assert!(ui.key(KeyInput::Redo));
+    assert_eq!(ui.state.draft, "alpha  gamma");
+}
+
+#[test]
+fn text_context_menu_pastes_at_a_selection_or_the_new_caret() {
+    let mut ui = chat(true);
+    enable_text_menu(&mut ui);
+    ui.text_input("alpha beta gamma");
+    ui.frame(W);
+    let at = (74.0, 23.0);
+    click(&mut ui, at);
+    click(&mut ui, at);
+    assert!(ui.secondary_click(at));
+    ui.frame(W);
+    assert!(ui.key(KeyInput::Enter));
+    assert!(ui.state.sent.is_empty(), "Enter without a highlighted row cannot submit");
+    click(&mut ui, (100.0, 94.0)); // Paste
+    assert!(ui.take_paste_request());
+    assert!(!ui.take_paste_request(), "only one clipboard read per menu command");
+    assert!(!ui.paste(""));
+    assert_eq!(ui.selection_text().as_deref(), Some("beta"));
+    assert!(ui.paste("мир"));
+    assert_eq!(ui.state.draft, "alpha мир gamma");
+    assert!(ui.key(KeyInput::Undo));
+    assert_eq!(ui.selection_text().as_deref(), Some("beta"));
+    ui.frame(W);
+    assert!(ui.secondary_click((282.0, 23.0)));
+    ui.frame(W);
+    assert!(ui.selection_text().is_none());
+    ui.key(KeyInput::Down); // no selection: Cut and Copy are disabled
+    ui.key(KeyInput::Enter);
+    assert!(ui.take_paste_request());
+    assert!(ui.paste("!"));
+    assert_eq!(ui.state.draft, "alpha beta gamma!");
+    assert!(ui.has_focus());
+}
+
+#[test]
+fn text_context_menu_switches_fields_and_protects_secure_and_disabled_values() {
+    struct Fields { first: String, secret: String, blurred: usize, focused: usize }
+    let mut ui = Ui::new(Fields { first: "one".into(), secret: "abc".into(), blurred: 0, focused: 0 }, |s: &Fields| {
+        vstack((
+            text_field(&s.first, "", |s: &mut Fields, v| s.first = v)
+                .on_blur(|s| s.blurred += 1).size(280.0, 50.0),
+            text_field(&s.secret, "", |s: &mut Fields, v| s.secret = v)
+                .on_focus(|s| s.focused += 1).secure().size(280.0, 50.0),
+            text_field("locked", "", |_: &mut Fields, _| panic!("disabled")).disabled(true).size(280.0, 50.0),
+        )).place(Align::Start, Align::Start)
+    });
+    enable_text_menu(&mut ui);
+    ui.frame(W);
+    assert!(!ui.secondary_click((24.0, 122.0)));
+    click(&mut ui, (24.0, 122.0));
+    assert!(!ui.has_focus());
+    click(&mut ui, (24.0, 22.0));
+    ui.key(KeyInput::SelectAll);
+    assert!(ui.secondary_click((24.0, 72.0)));
+    ui.frame(W);
+    assert_eq!((ui.state.blurred, ui.state.focused), (1, 1));
+    ui.key(KeyInput::Up); // Select All
+    ui.key(KeyInput::Enter);
+    ui.frame(W);
+    assert!(ui.secondary_click((24.0, 72.0)));
+    ui.frame(W);
+    click(&mut ui, (55.0, 91.0)); // Cut disabled
+    click(&mut ui, (55.0, 117.0)); // Copy disabled
+    assert!(ui.requests.is_empty());
+    assert_eq!(ui.state.secret, "abc");
+    ui.key(KeyInput::Down);
+    ui.key(KeyInput::Enter);
+    assert!(ui.take_paste_request());
+    assert!(ui.paste("new"));
+    assert_eq!(ui.state.secret, "new");
+    assert_eq!(ui.state.first, "one");
+    assert_eq!((ui.state.blurred, ui.state.focused), (1, 1));
+    ui.frame(W);
+    assert!(ui.secondary_click((222.0, 72.0)));
+    ui.frame(W);
+    ui.key(KeyInput::Down);
+    ui.key(KeyInput::Enter);
+    ui.frame(W);
+    click(&mut ui, (24.0, 22.0));
+    assert!(!ui.take_paste_request(), "a delayed poll cannot paste into another field");
+}
+
+#[test]
+fn text_context_menu_stays_in_the_topmost_modal() {
+    let mut ui = Ui::new(true, |s: &bool| zstack((
+        text_field("background", "", |_: &mut bool, _| {}).size(200.0, 44.0).place(Align::Start, Align::Start),
+        modal(*s, |s: &mut bool| *s = false, text_field("dialog", "", |_: &mut bool, _| {}).size(200.0, 44.0)),
+    )).fill());
+    enable_text_menu(&mut ui);
+    for _ in 0..5 { ui.frame(W); }
+    assert!(!ui.secondary_click((15.0, 18.0)), "no pass-through to background");
+    assert!(ui.secondary_click((200.0, 200.0)));
+    ui.frame(W);
+    ui.key(KeyInput::Up);
+    ui.key(KeyInput::Enter);
+    assert_eq!(ui.selection_text().as_deref(), Some("dialog"));
+    ui.frame(W);
+    assert!(ui.secondary_click((120.0, 200.0)));
+    ui.frame(W);
+    click(&mut ui, (15.0, 18.0));
+    assert!(ui.state && ui.has_focus(), "outside click dismisses just the menu");
+    ui.frame(W);
+    assert!(ui.secondary_click((200.0, 200.0)));
+    ui.frame(W);
+    assert!(ui.key(KeyInput::Escape));
+    assert!(ui.state && ui.has_focus(), "Escape dismisses just the menu");
+}
+
+#[test]
+fn text_context_menu_copies_only_the_highlight_over_a_row_menu() {
+    let mut ui = Ui::new(0, |_: &i32| {
+        vstack(text("Привет, дорогой мир").context_menu(menu(vec![
+            MenuItem::action("Whole row", |count: &mut i32| *count += 1),
+        ]))).selectable().place(Align::Start, Align::Start)
+    });
+    enable_text_menu(&mut ui);
+    ui.frame(W);
+    let (x, y, w, h) = text_rects(&ui)[0];
+    let at = (x + w * 0.55, y + h * 0.5);
+    click(&mut ui, at);
+    click(&mut ui, at);
+    ui.frame(W);
+    assert_eq!(ui.selection_text().as_deref(), Some("дорогой"));
+    assert!(ui.secondary_click(at));
+    ui.frame(W);
+    click(&mut ui, (at.0 + 25.0, at.1 + 20.0));
+    assert_eq!(ui.state, 0);
+    assert_eq!(ui.requests, [ruru::WindowRequest::SetClipboard("дорогой".into())]);
+    assert_eq!(ui.selection_text().as_deref(), Some("дорогой"));
+    ui.frame(W);
+    assert!(ui.secondary_click((x + 3.0, at.1)));
+    ui.frame(W);
+    ui.key(KeyInput::Down);
+    ui.key(KeyInput::Enter);
+    assert_eq!(ui.state, 1, "the rest of the same row retains its own menu");
+}
+
+fn selected_rows(enabled: bool) -> Ui<Vec<usize>> {
+    let mut ui = Ui::new(Vec::new(), |_: &Vec<usize>| {
+        let row = |index| text("first second").width(300.0).height(48.0)
+            .context_menu(menu(vec![MenuItem::action("Whole row", move |log: &mut Vec<usize>| log.push(index))]));
+        vstack((row(0), row(1))).selectable().place(Align::Start, Align::Start)
+    });
+    if enabled { enable_text_menu(&mut ui); }
+    ui.frame(W);
+    let (left, top, _, h) = text_rects(&ui)[0];
+    drag(&mut ui, (left + 1.0, top + h * 0.5), (left + 28.0, top + h * 0.5));
+    ui.frame(W);
+    ui
+}
+
+#[test]
+fn text_context_menu_leaves_other_rows_and_padding_alone_and_is_opt_in() {
+    for (enabled, dx, dy, expected) in [(false, 0.0, 0.0, 0), (true, 0.0, 48.0, 1), (true, 240.0, 0.0, 0)] {
+        let mut ui = selected_rows(enabled);
+        let [x, y, w, h] = quads(&ui, SEL)[0];
+        assert!(ui.secondary_click((x + w * 0.5 + dx, y + h * 0.5 + dy)));
+        ui.frame(W);
+        ui.key(KeyInput::Down);
+        ui.key(KeyInput::Enter);
+        assert_eq!(ui.state, [expected], "enabled={enabled}, dx={dx}, dy={dy}");
+        assert!(ui.requests.is_empty());
+    }
+}
+
+#[test]
+fn text_context_menu_returns_keyboard_navigation_to_the_current_row() {
+    let mut ui = selected_rows(true);
+    let [x, y, w, h] = quads(&ui, SEL)[0];
+    assert!(ui.secondary_click((x + w * 0.5, y + h * 0.5)));
+    ui.frame(W);
+    assert!(ui.key(KeyInput::Escape));
+    for pos in [(12.0, 60.0), (250.0, 12.0)] {
+        ui.frame(W);
+        assert!(ui.secondary_click(pos));
+        ui.frame(W);
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        ui.frame(W);
+        assert!(ui.key(KeyInput::Down));
+        assert!(ui.key(KeyInput::Enter));
+    }
+    assert_eq!(ui.state, [1, 0]);
+}
+
 // ---------------------------------------------------------------- trackpad at the edge
 
 /// Content top (screen y of the tall red rect) in a 400 pt scroll view.
